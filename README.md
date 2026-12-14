@@ -1,22 +1,24 @@
 # 🧠 Offline Local LLM Application with RAG
 
-A premium, fully offline, privacy-first chatbot application that lets you chat with local Large Language Models (LLMs) and perform Retrieval-Augmented Generation (RAG) over your PDF and text documents. 
+A privacy-first chatbot that lets you chat with open Large Language Models and run Retrieval-Augmented Generation (RAG) over your PDF and text documents, **entirely inside your browser**.
 
-Built using a **FastAPI** backend, a **React 19 + Tailwind CSS v4** frontend, and powered entirely by **Ollama** running locally on your machine.
+There is no server: the chat model runs on your GPU through **WebGPU** ([WebLLM](https://github.com/mlc-ai/web-llm)), embeddings run with **[Transformers.js](https://github.com/huggingface/transformers.js)**, and model weights are downloaded once from the **Hugging Face Hub** and cached by the browser. Your chats and documents never leave your device.
+
+**▶ Live demo:** https://juan-jose-aos-rivera.github.io/Offline-Local-LLM-Application/
 
 ---
 
 ## 🚀 Key Features
 
-*   **100% Offline & Private:** No API keys, no subscription fees, and no third-party data tracking. All models and data remain local.
-*   **Dynamic Local LLM Selection:** Automatically fetches and allows switching between any models currently installed on your local Ollama setup (e.g., `llama3.2`, `mistral`, `gemma2`).
+*   **100% client-side & private:** No API keys, no backend, no tracking. Documents, embeddings and chat history are stored in your browser's IndexedDB.
+*   **Selectable in-browser LLMs:** Llama 3.2 (1B / 3B) and Qwen 2.5 (1.5B / 3B), 4-bit quantized. The app picks `q4f16` builds when your GPU supports 16-bit shaders and `q4f32` otherwise.
 *   **Retrieval-Augmented Generation (RAG):**
-    *   **Document Ingestion:** Upload `.pdf`, `.txt`, or `.md` files.
-    *   **Local Chunking & Embeddings:** Documents are automatically chunked and embedded locally using `nomic-embed-text`.
-    *   **In-Memory SQLite Vector Search:** Computes cosine similarity (dot product of normalized vectors) directly in SQLite/Python to inject relevant context.
-*   **Real-time Streaming Responses:** Uses Server-Sent Events (SSE) to stream model responses token-by-token.
-*   **Threaded Chat Sessions:** Save and manage multiple chat histories, persist conversation logs, and delete threads.
-*   **Customizable System Prompts:** Fine-tune model behavior directly from the user interface.
+    *   **Document ingestion:** Upload `.pdf`, `.txt`, or `.md` files. PDFs are parsed with pdf.js.
+    *   **Chunking & embeddings:** 700-character chunks with 100 characters of overlap, embedded with `multilingual-e5-small` (English and Spanish).
+    *   **Vector search:** Cosine similarity over normalized vectors; the top 4 chunks are injected into the prompt.
+*   **Real-time streaming responses** token by token, with a stop button.
+*   **Threaded chat sessions** that persist across reloads.
+*   **Customizable system prompt** from the UI.
 
 ---
 
@@ -24,99 +26,62 @@ Built using a **FastAPI** backend, a **React 19 + Tailwind CSS v4** frontend, an
 
 ```mermaid
 graph TD
-    User([User Client]) <--> Frontend[React 19 + Tailwind v4]
-    Frontend <--> |HTTP & SSE| Backend[FastAPI Server]
-    Backend <--> |SQL Queries| DB[(SQLite Database)]
-    Backend <--> |Local API| Ollama[Ollama Engine]
-    Ollama <--> |LLMs / Embeddings| LocalModels[nomic-embed-text / llama3.2 / etc]
+    User([User]) <--> UI[React 19 + Tailwind v4]
+    UI <--> DB[(IndexedDB via Dexie)]
+    UI --> PDF[pdf.js text extraction]
+    UI <--> EW[Embedding Web Worker<br/>Transformers.js · WASM]
+    UI <--> LW[LLM Web Worker<br/>WebLLM · WebGPU]
+    EW -. first use .-> HF[(Hugging Face Hub<br/>model weights)]
+    LW -. first use .-> HF
 ```
 
 ### Data Layer
-The database is structured locally inside a SQLite file: `local_llm.db`. It contains three tables:
-1.  `sessions`: Tracks chat thread titles and timestamps.
-2.  `messages`: Persists chat logs (role and text content).
-3.  `document_chunks`: Stores text segments, document sources, and raw vector embedding JSON arrays for semantic similarity matching.
+Everything is stored in an IndexedDB database named `localmind` with three tables:
+1.  `sessions`: chat thread titles and timestamps.
+2.  `messages`: chat logs (role and text content).
+3.  `chunks`: text segments, their source document, the embedding model used, and the embedding vector (`Float32Array`).
 
 ---
 
-## 🛠️ Prerequisites
+## 🛠️ Requirements
 
-1.  **Node.js & pnpm:** To run the React client.
-2.  **Python 3.10+:** To run the FastAPI server.
-3.  **Ollama:** Make sure Ollama is installed and running on your system.
-    *   [Download Ollama](https://ollama.com/)
-    *   Pull an LLM (e.g., `llama3.2`):
-        ```bash
-        ollama pull llama3.2
-        ```
-    *   Pull the embedding model (required for RAG):
-        ```bash
-        ollama pull nomic-embed-text
-        ```
+*   A browser with **WebGPU**: a recent Chrome or Edge on desktop works out of the box. Without WebGPU you can still attach documents, but the chat model cannot run.
+*   Enough GPU memory for the model you pick (about 1 GB for Llama 3.2 1B, up to about 3 GB for the 3B models) and free disk space for the browser cache.
+*   The first answer downloads the model (hundreds of MB to a few GB). After that it loads from the cache.
 
 ---
 
-## ⚙️ Quick Start
+## ⚙️ Quick Start (local development)
 
-Follow these steps to run both services simultaneously.
+```bash
+cd frontend
+pnpm install
+pnpm dev        # http://localhost:5173
+pnpm test       # unit tests (chunking, retrieval, model catalogue)
+pnpm lint
+```
 
-### 1. Backend Setup
-1.  Navigate to the `backend` directory:
-    ```bash
-    cd backend
-    ```
-2.  Create and activate a virtual environment:
-    ```bash
-    python -m venv venv
-    source venv/bin/activate  # On Windows: venv\Scripts\activate
-    ```
-3.  Install dependencies:
-    ```bash
-    pip install -r requirements.txt
-    ```
-4.  Start the FastAPI development server:
-    ```bash
-    uvicorn app.main:app --reload
-    ```
-    The backend will run on [http://localhost:8000](http://localhost:8000).
+## 🌐 Deployment to GitHub Pages
 
-### 2. Frontend Setup
-1.  Navigate to the `frontend` directory:
-    ```bash
-    cd frontend
-    ```
-2.  Install dependencies:
-    ```bash
-    pnpm install
-    ```
-3.  Start the Vite dev server:
-    ```bash
-    pnpm dev
-    ```
-    The frontend will run on [http://localhost:5173](http://localhost:5173).
+The workflow in [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) lints, tests, builds and deploys the frontend on every push to `main` that touches `frontend/`.
+
+One-time setup: in the repository go to **Settings → Pages → Build and deployment** and set **Source** to **GitHub Actions**.
 
 ---
 
 ## 🗺️ File Structure & Code Tour
 
-*   **[`backend/app/main.py`](file:///Users/mini_juanjo/Development/AI%20Engineering%20Proyects/Offline-Local-LLM-Application/backend/app/main.py):** Main API routes for model detection, sessions, documents, and real-time SSE streaming chat with RAG.
-*   **[`backend/app/services.py`](file:///Users/mini_juanjo/Development/AI%20Engineering%20Proyects/Offline-Local-LLM-Application/backend/app/services.py):** Encapsulates integrations with Ollama (embeddings & streaming chat) and handles PDF text extraction and sliding window text chunking.
-*   **[`backend/app/database.py`](file:///Users/mini_juanjo/Development/AI%20Engineering%20Proyects/Offline-Local-LLM-Application/backend/database.py):** Schema definitions and SQLite initializations.
-*   **[`frontend/src/App.jsx`](file:///Users/mini_juanjo/Development/AI%20Engineering%20Proyects/Offline-Local-LLM-Application/frontend/src/App.jsx):** Main React component managing the workspace UI, streaming inputs, document attachments, and dark mode controls.
-*   **[`frontend/src/index.css`](file:///Users/mini_juanjo/Development/AI%20Engineering%20Proyects/Offline-Local-LLM-Application/frontend/src/index.css):** Custom styling setup using Tailwind CSS v4.
+*   **[`frontend/src/App.jsx`](frontend/src/App.jsx):** Workspace UI: sessions, document attachments, model picker and streaming chat.
+*   **[`frontend/src/lib/llm.js`](frontend/src/lib/llm.js)** and **[`frontend/src/workers/llm.worker.js`](frontend/src/workers/llm.worker.js):** WebLLM engine in a Web Worker; loads models on demand and streams tokens.
+*   **[`frontend/src/lib/embeddings.js`](frontend/src/lib/embeddings.js)** and **[`frontend/src/workers/embedding.worker.js`](frontend/src/workers/embedding.worker.js):** Transformers.js embedding pipeline in a Web Worker.
+*   **[`frontend/src/lib/retrieval.js`](frontend/src/lib/retrieval.js):** Similarity search and prompt building (history trimmed to fit the 4k-token context window).
+*   **[`frontend/src/lib/chunking.js`](frontend/src/lib/chunking.js):** Sliding-window text chunking.
+*   **[`frontend/src/lib/documents.js`](frontend/src/lib/documents.js):** PDF and text extraction.
+*   **[`frontend/src/lib/db.js`](frontend/src/lib/db.js):** IndexedDB schema and queries.
+*   **[`frontend/src/lib/config.js`](frontend/src/lib/config.js):** Models, chunk sizes, retrieval and prompt budget settings.
 
----
-
-## 📡 API Reference
-
-| Endpoint | Method | Description |
-| :--- | :--- | :--- |
-| `/api/models` | `GET` | Fetches local models downloaded on Ollama. |
-| `/api/sessions` | `GET` / `POST` | Lists all chat sessions or creates a new thread. |
-| `/api/sessions/{id}` | `DELETE` | Deletes a session and cascades deletes messages/documents. |
-| `/api/sessions/{id}/messages` | `GET` | Retrieves full message history for a session. |
-| `/api/sessions/{id}/documents` | `GET` / `POST` | Lists uploaded documents or uploads a new document for chunking & embedding. |
-| `/api/chat/stream` | `POST` | Streams response tokens with SSE and performs local similarity search. |
+### Legacy backend
+The original version used a FastAPI server with SQLite and [Ollama](https://ollama.com/) (`llama3.2` and `nomic-embed-text`). That code is kept in [`backend/`](backend/) for reference, but the current frontend no longer calls it.
 
 ---
 
