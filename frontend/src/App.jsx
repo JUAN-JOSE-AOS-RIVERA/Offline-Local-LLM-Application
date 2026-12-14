@@ -1,20 +1,52 @@
 import { useState, useEffect, useRef } from 'react';
-import { 
-  Plus, 
-  Trash2, 
-  Send, 
-  Square, 
-  Sparkles, 
-  Bot, 
-  User, 
-  SlidersHorizontal, 
+import {
+  Plus,
+  Trash2,
+  Send,
+  Square,
+  Sparkles,
+  Bot,
+  User,
+  SlidersHorizontal,
   MessageSquare,
-  Volume2,
   Paperclip,
   FileText,
-  Loader2
+  Loader2,
+  AlertTriangle
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+
+import { CHAT_MODELS, DEFAULT_CHAT_MODEL_KEY, EMBEDDING_MODEL, resolveModel } from './lib/config.js';
+import { chunkText } from './lib/chunking.js';
+import { buildChatMessages, topK } from './lib/retrieval.js';
+import {
+  addChunks,
+  addMessage,
+  createSession,
+  deleteSession,
+  getChunks,
+  listDocuments,
+  listMessages,
+  listSessions,
+} from './lib/db.js';
+import { extractText } from './lib/documents.js';
+import { embedDocuments, embedQuery } from './lib/embeddings.js';
+import { interruptGeneration, streamChat } from './lib/llm.js';
+import { detectWebGPU } from './lib/webgpu.js';
+
+const formatGB = (mb) => (mb ? `~${(mb / 1024).toFixed(1)} GB` : '');
+
+// Errors can come back from the WebLLM worker as DOMExceptions or plain objects.
+function describeError(error) {
+  const text = error?.message || String(error);
+  if (/quota/i.test(text)) {
+    return 'Your browser does not have enough storage space to cache this model. Free up disk space or pick a smaller model.';
+  }
+  if (/device (was )?lost|out of memory/i.test(text)) {
+    return 'The GPU ran out of memory. Try a smaller model or close other GPU-heavy tabs, then send the message again.';
+  }
+  return text || 'The model failed to generate an answer.';
+}
 
 export default function App() {
   // State variables
@@ -22,131 +54,101 @@ export default function App() {
   const [activeSessionId, setActiveSessionId] = useState(null);
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
-  const [models, setModels] = useState([]);
-  const [selectedModel, setSelectedModel] = useState('');
+  const [selectedModelKey, setSelectedModelKey] = useState(DEFAULT_CHAT_MODEL_KEY);
   const [systemPrompt, setSystemPrompt] = useState('You are a helpful, concise AI coding assistant.');
   const [showSettings, setShowSettings] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [sessionDocuments, setSessionDocuments] = useState([]);
   const [isUploading, setIsUploading] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState(null);
+  const [gpu, setGpu] = useState({ checked: false, supported: false, f16: false, reason: null });
+  // Progress of model downloads / retrieval shown while the assistant prepares an answer.
+  const [status, setStatus] = useState(null);
 
-  // Refs for scrolling and cancelling streams
+  // Ref for auto-scrolling
   const messagesEndRef = useRef(null);
-  const abortControllerRef = useRef(null);
 
-  // API Backend Base URL
-  const API_BASE = 'http://localhost:8000/api';
+  // Chat models offered by WebLLM for this GPU (q4f16 when supported, q4f32 otherwise)
+  const models = CHAT_MODELS.map((model) => resolveModel(model, gpu.f16));
+  const selectedModel = models.find((m) => m.key === selectedModelKey) ?? models[0];
 
   // ------------------------------------
-  // 1. Initial Load & Fetching Config
+  // 1. Initial Load
   // ------------------------------------
   useEffect(() => {
-    fetchSessions();
-    fetchModels();
+    let cancelled = false;
+    (async () => {
+      const [gpuInfo, storedSessions] = await Promise.all([detectWebGPU(), listSessions()]);
+      if (cancelled) return;
+      setGpu({ checked: true, ...gpuInfo });
+      setSessions(storedSessions);
+      if (storedSessions.length > 0) setActiveSessionId(storedSessions[0].id);
+    })();
+    return () => { cancelled = true; };
   }, []);
 
-  // Fetch messages whenever active session changes
+  // Load messages and documents whenever the active session changes
   useEffect(() => {
-    if (activeSessionId) {
-      fetchMessages(activeSessionId);
-      fetchSessionDocuments(activeSessionId);
-    } else {
-      setMessages([]);
-      setSessionDocuments([]);
-    }
+    let cancelled = false;
+    (async () => {
+      const [storedMessages, documents] = activeSessionId
+        ? await Promise.all([listMessages(activeSessionId), listDocuments(activeSessionId)])
+        : [[], []];
+      if (cancelled) return;
+      setMessages(storedMessages);
+      setSessionDocuments(documents);
+    })();
+    return () => { cancelled = true; };
   }, [activeSessionId]);
 
   // Auto scroll to bottom
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isGenerating]);
+  }, [messages, isGenerating, status]);
 
   // ------------------------------------
-  // 2. API Communication Handlers
+  // 2. Sessions & Documents (IndexedDB)
   // ------------------------------------
-  const fetchSessions = async () => {
-    try {
-      const response = await fetch(`${API_BASE}/sessions`);
-      if (response.ok) {
-        const data = await response.json();
-        setSessions(data);
-        // Default to the most recent session if available and none selected
-        if (data.length > 0 && !activeSessionId) {
-          setActiveSessionId(data[0].id);
-        }
-      }
-    } catch (error) {
-      console.error('Error fetching sessions:', error);
-    }
-  };
-
-  const fetchModels = async () => {
-    try {
-      const response = await fetch(`${API_BASE}/models`);
-      if (response.ok) {
-        const data = await response.json();
-        setModels(data.models);
-        if (data.models.length > 0) {
-          setSelectedModel(data.models[0]);
-        }
-      }
-    } catch (error) {
-      console.error('Error fetching models:', error);
-    }
-  };
-
-  const fetchMessages = async (sessionId) => {
-    try {
-      const response = await fetch(`${API_BASE}/sessions/${sessionId}/messages`);
-      if (response.ok) {
-        const data = await response.json();
-        setMessages(data);
-      }
-    } catch (error) {
-      console.error('Error fetching messages:', error);
-    }
-  };
-
-  const fetchSessionDocuments = async (sessionId) => {
-    try {
-      const response = await fetch(`${API_BASE}/sessions/${sessionId}/documents`);
-      if (response.ok) {
-        const data = await response.json();
-        setSessionDocuments(data.documents);
-      }
-    } catch (error) {
-      console.error('Error fetching session docs:', error);
-    }
-  };
-
   const handleFileUpload = async (e) => {
-    const file = e.target.files[0];
+    const fileInput = e.target;
+    const file = fileInput.files?.[0];
     if (!file || !activeSessionId || isUploading) return;
 
+    const sessionId = activeSessionId;
     setIsUploading(true);
-    const formData = new FormData();
-    formData.append('file', file);
+    setUploadStatus('Reading file...');
 
     try {
-      const response = await fetch(`${API_BASE}/sessions/${activeSessionId}/documents`, {
-        method: 'POST',
-        body: formData,
-      });
-
-      if (response.ok) {
-        alert(`Successfully uploaded and embedded ${file.name}!`);
-        fetchSessionDocuments(activeSessionId);
-      } else {
-        const errData = await response.json();
-        alert(`Failed to upload: ${errData.detail || 'Unknown error'}`);
+      // 1. Extract text from the PDF/Text file
+      const text = await extractText(file);
+      // 2. Split text into chunks
+      const chunks = chunkText(text);
+      if (chunks.length === 0) {
+        throw new Error('No readable text could be extracted from this file.');
       }
+      // 3. Generate embeddings in a Web Worker
+      setUploadStatus(`Vectorizing 0/${chunks.length}...`);
+      const vectors = await embedDocuments(chunks, {
+        onProgress: (done, total) => setUploadStatus(`Vectorizing ${done}/${total}...`),
+        onModelProgress: (progress) =>
+          setUploadStatus(`Downloading embedding model ${Math.round(progress)}%...`),
+      });
+      // 4. Save to IndexedDB
+      await addChunks(
+        sessionId,
+        file.name,
+        EMBEDDING_MODEL.id,
+        chunks.map((content, i) => ({ content, embedding: vectors[i] })),
+      );
+      setSessionDocuments(await listDocuments(sessionId));
     } catch (error) {
-      console.error('Error uploading file:', error);
-      alert('Error connecting to backend for file upload.');
+      console.error('Error processing file:', error);
+      alert(`Failed to process ${file.name}: ${error.message}`);
     } finally {
       setIsUploading(false);
+      setUploadStatus(null);
       // Clear file input
-      e.target.value = null;
+      fileInput.value = '';
     }
   };
 
@@ -154,138 +156,91 @@ export default function App() {
     const title = prompt('Enter chat session title:', 'New Conversation');
     if (!title || !title.trim()) return;
 
-    try {
-      const response = await fetch(`${API_BASE}/sessions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: title.trim() }),
-      });
-      if (response.ok) {
-        const newSession = await response.json();
-        setSessions([newSession, ...sessions]);
-        setActiveSessionId(newSession.id);
-      }
-    } catch (error) {
-      console.error('Error creating session:', error);
-    }
+    const newSession = await createSession(title.trim());
+    setSessions((prev) => [newSession, ...prev]);
+    setActiveSessionId(newSession.id);
   };
 
   const handleDeleteSession = async (e, sessionId) => {
     e.stopPropagation(); // Avoid triggering active session selection
     if (!confirm('Are you sure you want to delete this chat thread?')) return;
 
-    try {
-      const response = await fetch(`${API_BASE}/sessions/${sessionId}`, {
-        method: 'DELETE',
-      });
-      if (response.ok) {
-        const updated = sessions.filter(s => s.id !== sessionId);
-        setSessions(updated);
-        if (activeSessionId === sessionId) {
-          setActiveSessionId(updated.length > 0 ? updated[0].id : null);
-        }
-      }
-    } catch (error) {
-      console.error('Error deleting session:', error);
+    await deleteSession(sessionId);
+    const updated = sessions.filter((s) => s.id !== sessionId);
+    setSessions(updated);
+    if (activeSessionId === sessionId) {
+      setActiveSessionId(updated.length > 0 ? updated[0].id : null);
     }
   };
 
   // ------------------------------------
-  // 3. Streaming Chat Engine (SSE Fetch)
+  // 3. Streaming Chat Engine (WebLLM + RAG)
   // ------------------------------------
-  const handleSendMessage = async (textToSend = null) => {
-    const text = textToSend || input;
-    if (!text.trim() || !activeSessionId || isGenerating) return;
+  const handleSendMessage = async () => {
+    const text = input.trim();
+    if (!text || !activeSessionId || isGenerating || !selectedModel) return;
+    if (!gpu.supported) {
+      alert('This browser cannot run the chat model because WebGPU is not available. Try a recent Chrome or Edge on desktop.');
+      return;
+    }
 
-    // Reset input box
-    if (!textToSend) setInput('');
+    const sessionId = activeSessionId;
+    // Error notices shown in the chat are not part of the conversation
+    const history = messages.filter((m) => !m.content.startsWith('⚠️'));
+    setInput('');
 
-    // 1. Temporarily add the User message to the local list (before backend streams)
-    const userMsg = { role: 'user', content: text };
-    setMessages(prev => [...prev, userMsg]);
+    // Show the user message and an empty assistant placeholder to stream into
+    setMessages((prev) => [...prev, { role: 'user', content: text }, { role: 'assistant', content: '' }]);
     setIsGenerating(true);
 
-    // 2. Prepare AbortController to support stopping the stream
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    // 3. Create a temporary placeholder for the streaming Assistant response
-    let partialContent = '';
-    setMessages(prev => [...prev, { role: 'assistant', content: '' }]);
-
-    try {
-      const response = await fetch(`${API_BASE}/chat/stream`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          session_id: activeSessionId,
-          content: text,
-          model: selectedModel || undefined,
-          system_prompt: systemPrompt || undefined
-        }),
-        signal: controller.signal
+    const updateAssistant = (content) =>
+      setMessages((prev) => {
+        const updated = [...prev];
+        updated[updated.length - 1] = { role: 'assistant', content };
+        return updated;
       });
 
-      if (!response.ok) throw new Error('API server returned error status');
+    let partialContent = '';
+    try {
+      await addMessage(sessionId, 'user', text);
 
-      // 4. Set up browser reader for Streaming Response body
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
+      // 1. Retrieve the most similar chunks if this session has documents
+      let contextChunks = [];
+      const chunks = await getChunks(sessionId, EMBEDDING_MODEL.id);
+      if (chunks.length > 0) {
+        setStatus({ text: 'Searching your documents...' });
+        const queryVector = await embedQuery(text, {
+          onModelProgress: (progress) =>
+            setStatus({ text: 'Downloading embedding model...', progress: progress / 100 }),
+        });
+        contextChunks = topK(queryVector, chunks);
+      }
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
+      // 2. Build the prompt (system + recent history + context-injected question)
+      const chatMessages = buildChatMessages({ systemPrompt, history, question: text, contextChunks });
 
-        // Decode binary block to text
-        buffer += decoder.decode(value, { stream: true });
-        
-        // Split lines by double-newline standard of SSE
-        const lines = buffer.split('\n');
-        buffer = lines.pop(); // Keep partial line in buffer
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (trimmed.startsWith('data: ')) {
-            try {
-              const parsed = JSON.parse(trimmed.slice(6));
-              if (parsed.text) {
-                partialContent += parsed.text;
-                // Update the last message (Assistant) in the list
-                setMessages(prev => {
-                  const updated = [...prev];
-                  updated[updated.length - 1] = { role: 'assistant', content: partialContent };
-                  return updated;
-                });
-              }
-            } catch (jsonErr) {
-              // Ignore partial JSON lines
-            }
-          }
-        }
+      // 3. Stream tokens from the in-browser model (downloads it on first use)
+      setStatus({ text: `Loading ${selectedModel.label}...` });
+      for await (const token of streamChat(selectedModel.id, chatMessages, {
+        onProgress: (report) => setStatus({ text: report.text, progress: report.progress }),
+      })) {
+        if (!partialContent) setStatus(null);
+        partialContent += token;
+        updateAssistant(partialContent);
       }
     } catch (error) {
-      if (error.name === 'AbortError') {
-        console.log('User cancelled stream generation.');
-      } else {
-        console.error('Error during streaming:', error);
-        setMessages(prev => [
-          ...prev, 
-          { role: 'assistant', content: `⚠️ Connection Error: Failed to retrieve answer from backend.` }
-        ]);
-      }
+      console.error('Error during generation:', error);
+      updateAssistant(`${partialContent}${partialContent ? '\n\n' : ''}⚠️ ${describeError(error)}`);
     } finally {
+      // Persist whatever was generated, including a stopped answer
+      if (partialContent) await addMessage(sessionId, 'assistant', partialContent);
+      setStatus(null);
       setIsGenerating(false);
-      abortControllerRef.current = null;
-      // Reload history to ensure SQLite sync values match
-      fetchMessages(activeSessionId);
     }
   };
 
   const handleStopGeneration = () => {
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
+    interruptGeneration();
   };
 
   const handleQuickPrompt = (promptText) => {
@@ -308,8 +263,13 @@ export default function App() {
               LocalMind
             </span>
           </div>
-          <span className="text-[10px] bg-slate-800 text-slate-400 px-2 py-0.5 rounded font-mono">
-            M4 GPU
+          <span
+            className={`text-[10px] px-2 py-0.5 rounded font-mono ${
+              !gpu.checked || gpu.supported ? 'bg-slate-800 text-slate-400' : 'bg-amber-950 text-amber-400'
+            }`}
+            title={gpu.reason || 'Models run on your GPU through WebGPU'}
+          >
+            {!gpu.checked ? 'GPU...' : gpu.supported ? 'WebGPU' : 'No WebGPU'}
           </span>
         </div>
 
@@ -420,7 +380,7 @@ export default function App() {
                   {isUploading ? (
                     <>
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-violet-500" />
-                      <span>Vectorizing...</span>
+                      <span>{uploadStatus || 'Vectorizing...'}</span>
                     </>
                   ) : (
                     <>
@@ -436,20 +396,37 @@ export default function App() {
             <div className="flex items-center gap-2">
               <label className="text-xs text-slate-500 font-medium font-mono uppercase">Model:</label>
               <select
-                value={selectedModel}
-                onChange={(e) => setSelectedModel(e.target.value)}
-                disabled={isGenerating}
+                value={selectedModel?.key ?? ''}
+                onChange={(e) => setSelectedModelKey(e.target.value)}
+                disabled={isGenerating || !gpu.supported}
+                title="Downloaded from Hugging Face on first use, then cached by your browser"
                 className="bg-slate-900 border border-slate-800 rounded-lg text-sm px-3 py-1.5 focus:outline-none focus:border-violet-500 cursor-pointer disabled:opacity-50"
               >
                 {models.length === 0 ? (
                   <option>No models found</option>
                 ) : (
-                  models.map(m => <option key={m} value={m}>{m}</option>)
+                  models.map((m) => (
+                    <option key={m.key} value={m.key}>
+                      {m.label} · {formatGB(m.vramMB)} VRAM
+                    </option>
+                  ))
                 )}
               </select>
             </div>
           </div>
         </header>
+
+        {/* WebGPU support warning */}
+        {gpu.checked && !gpu.supported && (
+          <div className="flex items-start gap-3 bg-amber-950/40 border-b border-amber-900/60 px-6 py-3 text-sm text-amber-200">
+            <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0 text-amber-400" />
+            <p>
+              The chat model needs WebGPU, which this browser doesn't provide. Use a recent Chrome or Edge on
+              desktop. Attaching documents still works here.
+              {gpu.reason && <span className="block text-xs text-amber-400/70 mt-0.5">{gpu.reason}</span>}
+            </p>
+          </div>
+        )}
 
         {/* Settings panel (System instructions drawer) */}
         {showSettings && (
@@ -473,7 +450,8 @@ export default function App() {
               <Bot className="w-16 h-16 text-violet-500 mb-4 animate-bounce" />
               <h2 className="text-2xl font-bold mb-2">Create a Session</h2>
               <p className="text-slate-400 text-sm">
-                Click the **New Chat** button in the sidebar to start your local privacy-first assistant.
+                Click the <strong className="text-slate-200">New Chat</strong> button in the sidebar to start your
+                private assistant. Everything runs in this browser tab.
               </p>
             </div>
           ) : messages.length === 0 ? (
@@ -483,7 +461,10 @@ export default function App() {
                 <Sparkles className="w-12 h-12 text-violet-500 mx-auto mb-4" />
                 <h1 className="text-3xl font-extrabold tracking-tight mb-2">What shall we build today?</h1>
                 <p className="text-slate-400 text-sm">
-                  Powered by Llama 3.2 running 100% locally on your machine.
+                  Powered by {selectedModel?.label ?? 'an open model'} running 100% in your browser with WebGPU.
+                </p>
+                <p className="text-slate-500 text-xs mt-1">
+                  The first answer downloads the model from Hugging Face; after that it loads from your browser cache.
                 </p>
               </div>
 
@@ -551,16 +532,20 @@ export default function App() {
                       // Render AI output as Markdown with react-markdown
                       <ReactMarkdown
                         components={{
-                          code({ node, inline, className, children, ...props }) {
-                            const match = /language-(\w+)/.exec(className || '');
-                            return !inline ? (
+                          pre({ children }) {
+                            return (
                               <pre className="bg-slate-950 p-3 rounded-lg overflow-x-auto border border-slate-800 font-mono text-xs my-2 text-emerald-400">
-                                <code className={className} {...props}>
-                                  {children}
-                                </code>
+                                {children}
                               </pre>
+                            );
+                          },
+                          code({ className, children }) {
+                            // Fenced blocks carry a language class or span several lines
+                            const isBlock = /language-/.test(className || '') || String(children).includes('\n');
+                            return isBlock ? (
+                              <code className={className}>{children}</code>
                             ) : (
-                              <code className="bg-slate-950 text-pink-400 px-1 py-0.5 rounded font-mono text-xs" {...props}>
+                              <code className="bg-slate-950 text-pink-400 px-1 py-0.5 rounded font-mono text-xs">
                                 {children}
                               </code>
                             );
@@ -586,8 +571,16 @@ export default function App() {
                   <div className="w-8 h-8 rounded-lg bg-violet-600/20 border border-violet-500/30 flex items-center justify-center shrink-0">
                     <Bot className="w-5 h-5 text-violet-400 animate-spin" />
                   </div>
-                  <div className="max-w-xl px-4 py-3 rounded-2xl text-sm bg-slate-900/80 border-slate-800/80 text-slate-400 rounded-tl-none italic">
-                    LocalMind is thinking...
+                  <div className="max-w-xl w-full px-4 py-3 rounded-2xl text-sm bg-slate-900/80 border-slate-800/80 text-slate-400 rounded-tl-none">
+                    <p className="italic">{status?.text || 'LocalMind is thinking...'}</p>
+                    {typeof status?.progress === 'number' && status.progress < 1 && (
+                      <div className="mt-2 h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full bg-violet-500 transition-all"
+                          style={{ width: `${Math.round(status.progress * 100)}%` }}
+                        />
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -639,7 +632,8 @@ export default function App() {
             </div>
           </div>
           <div className="text-center mt-2 text-[10px] text-slate-600">
-            LocalMind operates offline. Conversations are stored securely in local database.
+            LocalMind runs entirely in your browser. Models are downloaded once from Hugging Face; your chats and
+            documents stay on this device (IndexedDB).
           </div>
         </footer>
       </main>
